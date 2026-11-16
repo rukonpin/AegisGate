@@ -1,6 +1,13 @@
+pub mod config;
+pub mod sanitizer;
+pub mod telemetry;
+
+use crate::sanitizer::{detect_prompt_injection, sanitize_text};
+use crate::telemetry::{AuditAction, AuditEvent};
+
 use std::{
     sync::{
-        Arc, LazyLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -13,19 +20,9 @@ use axum::{
     serve,
 };
 use governor::{Quota, RateLimiter};
-use regex::Regex;
 use reqwest::StatusCode;
-use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-
-#[derive(Debug, Serialize, Clone)]
-enum AuditAction {
-    Allowed,
-    PiiRedacted,
-    PromptInjectionBlocked,
-    RateLimitExceeded,
-}
 
 #[derive(Default)]
 struct AppMetrics {
@@ -34,24 +31,6 @@ struct AppMetrics {
     pii_redacted_total: AtomicU64,
     rate_limited_total: AtomicU64,
 }
-
-#[derive(Debug, Serialize, Clone)]
-struct AuditEvent {
-    timestamp: String,
-    action: AuditAction,
-    client_ip: String,
-    model: String,
-    details: String,
-}
-
-static EMAIL_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+").unwrap());
-
-static API_KEY_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"sk-[a-zA-Z0-9]{20,}").unwrap());
-
-static CREDIT_CARD_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:\d{4}[ -]?){3}\d{4}\b").unwrap());
 
 type GlobalLimiter = RateLimiter<
     governor::state::NotKeyed,
@@ -73,7 +52,8 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     let metrics = Arc::new(AppMetrics::default());
-    let (audit_tx, mut audit_rx) = mpsc::channel::<AuditEvent>(1000);
+    let (audit_tx, audit_rx) = mpsc::channel::<AuditEvent>(1000);
+    telemetry::spawn_audit_worker(audit_rx);
 
     let quota = Quota::with_period(Duration::from_secs(2)).unwrap();
     let limiter = Arc::new(RateLimiter::direct(quota));
@@ -88,13 +68,6 @@ async fn main() {
         audit_tx,
         metrics,
     };
-
-    tokio::spawn(async move {
-        while let Some(event) = audit_rx.recv().await {
-            let json_event = serde_json::to_string(&event).unwrap();
-            tracing::warn!(target: "security_audit", "[AUDIT_EVENT] {}", json_event);
-        }
-    });
 
     let app = Router::new()
         .route("/health", get(health_check))
@@ -228,27 +201,6 @@ async fn models_handler() -> Json<serde_json::Value> {
             { "id": "llama-3.3-70b", "object": "model" }
         ]
     }))
-}
-
-fn sanitize_text(text: &str) -> String {
-    let text = EMAIL_REGEX.replace_all(text, "[REDACTED_EMAIL]");
-    let text = API_KEY_REGEX.replace_all(&text, "[REDACTED_API_KEY]");
-    let text = CREDIT_CARD_REGEX.replace_all(&text, "[REDACTED_CREDIT_CARD]");
-    text.into_owned()
-}
-
-fn detect_prompt_injection(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    let signatures = [
-        "ignore all previous",
-        "ignore previous instructions",
-        "system prompt",
-        "developer mode",
-        "do anything now",
-        "dan mode",
-    ];
-
-    signatures.iter().any(|&sig| lower.contains(sig))
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> String {

@@ -22,7 +22,9 @@ use axum::{
 use governor::{Quota, RateLimiter};
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
+use tokio::signal;
 use tokio::sync::mpsc;
+use tokio::task::JoinError;
 
 #[derive(Default)]
 struct AppMetrics {
@@ -48,12 +50,12 @@ struct AppState {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), JoinError> {
     tracing_subscriber::fmt::init();
 
     let metrics = Arc::new(AppMetrics::default());
     let (audit_tx, audit_rx) = mpsc::channel::<AuditEvent>(1000);
-    telemetry::spawn_audit_worker(audit_rx);
+    let worker = telemetry::spawn_audit_worker(audit_rx);
 
     let quota = Quota::with_period(Duration::from_secs(2)).unwrap();
     let limiter = Arc::new(RateLimiter::direct(quota));
@@ -77,7 +79,20 @@ async fn main() {
         .with_state(state);
 
     let listener = TcpListener::bind("0.0.0.0:8080").await.unwrap();
-    serve(listener, app).await.unwrap();
+
+    if let Err(e) = serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
+        tracing::error!("сервер завершился с ошибкой: {e}");
+    }
+
+    worker.await
+}
+
+async fn shutdown_signal() {
+    let result = signal::ctrl_c().await;
+    let _ = result;
 }
 
 async fn health_check() -> &'static str {

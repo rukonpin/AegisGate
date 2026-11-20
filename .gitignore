@@ -17,3 +17,6 @@ rustc-ice-*.txt
 
 # Local agent & private workspace rules
 AGENTS.md
+
+# IDE settings
+.vscode/

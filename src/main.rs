@@ -2,6 +2,7 @@ pub mod config;
 pub mod sanitizer;
 pub mod telemetry;
 
+use crate::config::Config;
 use crate::sanitizer::{detect_prompt_injection, sanitize_text};
 use crate::telemetry::{AuditAction, AuditEvent};
 
@@ -53,11 +54,13 @@ struct AppState {
 async fn main() -> Result<(), JoinError> {
     tracing_subscriber::fmt::init();
 
+    let config = Config::from_env();
+
     let metrics = Arc::new(AppMetrics::default());
     let (audit_tx, audit_rx) = mpsc::channel::<AuditEvent>(1000);
     let worker = telemetry::spawn_audit_worker(audit_rx);
 
-    let quota = Quota::with_period(Duration::from_secs(2)).unwrap();
+    let quota = Quota::with_period(Duration::from_secs(config.rate_limit_per_second)).unwrap();
     let limiter = Arc::new(RateLimiter::direct(quota));
 
     let state = AppState {
@@ -65,7 +68,7 @@ async fn main() -> Result<(), JoinError> {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap(),
-        upstream_url: "https://httpbin.org/post".to_string(),
+        upstream_url: config.upstream_url,
         limiter,
         audit_tx,
         metrics,
@@ -78,7 +81,7 @@ async fn main() -> Result<(), JoinError> {
         .route("/metrics", get(metrics_handler))
         .with_state(state);
 
-    let listener = TcpListener::bind("0.0.0.0:8080").await.unwrap();
+    let listener = TcpListener::bind((config.host, config.port)).await.unwrap();
 
     if let Err(e) = serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

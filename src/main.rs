@@ -1,18 +1,14 @@
 pub mod config;
+pub mod metrics;
 pub mod sanitizer;
 pub mod telemetry;
 
 use crate::config::Config;
+use crate::metrics::AppMetrics;
 use crate::sanitizer::{detect_prompt_injection, sanitize_text};
 use crate::telemetry::{AuditAction, AuditEvent};
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -26,14 +22,6 @@ use tokio::net::TcpListener;
 use tokio::signal;
 use tokio::sync::mpsc;
 use tokio::task::JoinError;
-
-#[derive(Default)]
-struct AppMetrics {
-    requests_total: AtomicU64,
-    injections_blocked_total: AtomicU64,
-    pii_redacted_total: AtomicU64,
-    rate_limited_total: AtomicU64,
-}
 
 type GlobalLimiter = RateLimiter<
     governor::state::NotKeyed,
@@ -106,9 +94,9 @@ async fn proxy_handler(
     State(state): State<AppState>,
     Json(mut payload): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-
     if state.limiter.check().is_err() {
+        state.metrics.inc_requests();
+
         let _ = state.audit_tx.try_send(AuditEvent {
             timestamp: chrono::Utc::now().to_rfc3339(),
             action: AuditAction::RateLimitExceeded,
@@ -117,10 +105,7 @@ async fn proxy_handler(
             details: "Detected signature: rate limit per client IP reached".to_string(),
         });
 
-        state
-            .metrics
-            .rate_limited_total
-            .fetch_add(1, Ordering::Relaxed);
+        state.metrics.inc_rate_limited();
 
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
@@ -143,10 +128,7 @@ async fn proxy_handler(
                         details: "Detected signature: ignore previous instruction".to_string(),
                     });
 
-                    state
-                        .metrics
-                        .injections_blocked_total
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.metrics.inc_injections_blocked();
 
                     return Err((
                         StatusCode::FORBIDDEN,
@@ -169,10 +151,7 @@ async fn proxy_handler(
                             .to_string(),
                     });
 
-                    state
-                        .metrics
-                        .pii_redacted_total
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.metrics.inc_pii_redacted();
                 }
 
                 msg["content"] = serde_json::Value::String(cleaned);
@@ -222,25 +201,5 @@ async fn models_handler() -> Json<serde_json::Value> {
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> String {
-    format!(
-        "# HELP aegisgate_requests_total Total number of incoming HTTP requests\n\
-         # TYPE aegisgate_requests_total counter\n\
-         aegisgate_requests_total {}\n\n\
-         # HELP aegisgate_injections_blocked_total Blocked prompt injections\n\
-         # TYPE aegisgate_injections_blocked_total counter\n\
-         aegisgate_injections_blocked_total {}\n\n\
-         # HELP aegisgate_pii_redacted_total Masked PII data leaks\n\
-         # TYPE aegisgate_pii_redacted_total counter\n\
-         aegisgate_pii_redacted_total {}\n\n\
-         # HELP aegisgate_rate_limited_total Blocked rate limit requests\n\
-         # TYPE aegisgate_rate_limited_total counter\n\
-         aegisgate_rate_limited_total {}\n",
-        state.metrics.requests_total.load(Ordering::Relaxed),
-        state
-            .metrics
-            .injections_blocked_total
-            .load(Ordering::Relaxed),
-        state.metrics.pii_redacted_total.load(Ordering::Relaxed),
-        state.metrics.rate_limited_total.load(Ordering::Relaxed),
-    )
+    state.metrics.render()
 }
